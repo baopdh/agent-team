@@ -1,0 +1,5 @@
+{
+  "name": "agent-team",
+  "version": "0.0.1",
+  "description": "A lead agent that plans and delegates to one executor teammate per task, in any project."
+}

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Start the agent-team lead in the current directory (the target project), inside tmux.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)"
+SESSION="team-$(basename "$PWD" | tr -c 'A-Za-z0-9_\n' '-')"
+CMD="claude --plugin-dir '$ROOT' --agent agent-team:lead"
+if [ -n "${TMUX:-}" ]; then
+  exec bash -c "$CMD"
+fi
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  exec tmux attach -t "$SESSION"
+fi
+exec tmux new-session -s "$SESSION" -c "$PWD" "$CMD"
