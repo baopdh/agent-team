@@ -15,7 +15,7 @@ The lead:
 1. reads the project's rules (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, anything they link) and tells you which apply;
 2. plans one task per executor and waits for your OK;
 3. spawns `agent-team:executor` teammates (max 5), each with a self-contained brief, its own worktree `../<project>-wt/<task>` and branch;
-4. relays blocked questions between executors and you;
+4. relays blocked questions between executors and you; each executor runs its own closed loop (implement, test, the project's required review until clean, fix findings, delivery steps such as the MR), then reports;
 5. integrates in its own worktree (never in your checkout) and reports honestly, then shuts teammates down and cleans up worktrees once you confirm.
 
 ## Layout
