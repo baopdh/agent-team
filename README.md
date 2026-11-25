@@ -14,7 +14,7 @@ team
 The lead:
 1. reads the project's rules (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, anything they link) and tells you which apply;
 2. plans one task per executor and waits for your OK;
-3. spawns `agent-team:executor` teammates (max 5), each with a self-contained brief, its own worktree `../<project>-wt/<task>` and branch (it reuses a clean local copy of a repo instead of cloning again, and asks you first if the copy has uncommitted changes);
+3. spawns `agent-team:executor` teammates (max 15), each with a self-contained brief, its own worktree `../<project>-wt/<task>` and branch (it reuses a clean local copy of a repo instead of cloning again, and asks you first if the copy has uncommitted changes);
 4. relays blocked questions between executors and you; each executor runs its own closed loop (implement, test, the project's required review until clean, fix findings, delivery steps such as the MR), then reports;
 5. integrates in its own worktree (never in your checkout) and reports honestly, then shuts teammates down and cleans up worktrees once you confirm.
 
@@ -40,7 +40,7 @@ Nothing is added to the target project. It loads its own CLAUDE.md, settings, MC
 
 ## Known limits
 
-- Agent teams are experimental and use many tokens; keep teams to 3-5 executors.
+- Agent teams are experimental and use many tokens; keep teams to 3-15 executors.
 - `/resume` and `/rewind` do not restore teammates.
 - Teammate permission prompts appear in the lead session.
 - A worktree has the committed rules files but not untracked or local settings (`settings.local.json`).
