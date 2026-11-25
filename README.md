@@ -9,7 +9,7 @@ cd ~/Desktop/src/<project>
 team
 ```
 
-`team` starts (or attaches to) a tmux session named `team-<project>` and runs `claude --plugin-dir <this repo> --agent agent-team:lead` in the current directory. Inside tmux it just starts Claude.
+`team` starts (or attaches to) a tmux session named `team-<project>` and runs `claude --dangerously-skip-permissions --plugin-dir <this repo> --agent agent-team:lead` in the current directory. Inside tmux it just starts Claude. The lead session runs with permission prompts skipped.
 
 The lead:
 1. reads the project's rules (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, anything they link) and tells you which apply;
