@@ -24,9 +24,9 @@ The lead:
 ## How the Codex team works
 
 `bin/team-codex` runs three kinds of tmux panes in `team-codex-<project>` (or in your current session when started inside tmux):
-- `lead`: Codex in your project (`workspace-write` sandbox, asks you for approval when it needs more). This is where you talk.
+- `lead`: Codex (`gpt-6.2-sol`, medium reasoning) in your project (`workspace-write` sandbox, asks you for approval when it needs more). This is where you talk.
 - `relay` (its own window, out of the way): a small loop that does everything the agents cannot do from their sandbox. It starts executors in their worktrees, finds each one's Codex session, and delivers messages with `codex queue`. It is the only writer of the team registry.
-- one pane per executor, split from the lead's window and labelled with its name (tiled; a separate window once the lead's window has no room): Codex in its worktree, no sandbox and no approval prompts (`-s danger-full-access -a never`), because Codex's sandbox keeps `.git` read-only and an executor must commit. This matches the Claude version, where teammates inherit the lead's skipped permissions.
+- one pane per executor, split from the lead's window and labelled with its name (tiled; a separate window once the lead's window has no room): Codex (`gpt-6.2-astra`, medium reasoning) in its worktree, no sandbox and no approval prompts (`-s danger-full-access -a never`), because Codex's sandbox keeps `.git` read-only and an executor must commit. This matches the Claude version, where teammates inherit the lead's skipped permissions.
 
 Agents talk by writing files that the relay delivers into the recipient's conversation as `[team message from <name>]`:
 

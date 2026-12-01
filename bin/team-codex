@@ -27,6 +27,8 @@ MAX_DELIVERY_TRIES = 5
 LEAD = "lead"
 RELAY = "relay"
 EXECUTOR_SANDBOX = "danger-full-access"
+LEAD_MODEL = ("gpt-6.2-sol", "medium")  # (model, reasoning effort)
+EXECUTOR_MODEL = ("gpt-6.2-astra", "medium")
 # `codex queue` delivers only between turns, so an agent that waits inside its turn never gets the reply.
 TURN_RULE = ("A message reaches you only after your current turn ends. Whenever you are waiting for anyone "
              "(a reply, a report, an approval), end your turn right away; do not wait, poll, sleep or re-check "
@@ -64,8 +66,10 @@ def playbook(role):
     return re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S).strip()
 
 
-def codex_command(prompt_file, sandbox, approval, extra=()):
-    parts = ["codex", "-s", sandbox, "-a", approval, "--no-alt-screen", *extra]
+def codex_command(prompt_file, sandbox, approval, model, extra=()):
+    name, effort = model
+    parts = ["codex", "-m", name, "-c", f"model_reasoning_effort={effort}",
+             "-s", sandbox, "-a", approval, "--no-alt-screen", *extra]
     return " ".join(shlex.quote(p) for p in parts) + f' "$(cat {shlex.quote(str(prompt_file))})"'
 
 
@@ -280,7 +284,7 @@ class Relay:
         prompt.write_text(executor_prompt(self.team, name, worktree, branch, req["brief"]))
         # Codex's workspace-write sandbox keeps .git read-only (even with --add-dir), so a sandboxed executor
         # cannot commit. Executors run unsandboxed, as Claude teammates inherit the lead's skipped permissions.
-        cmd = codex_command(prompt, EXECUTOR_SANDBOX, "never")
+        cmd = codex_command(prompt, EXECUTOR_SANDBOX, "never", EXECUTOR_MODEL)
         since = time.time()
         pane, where = self.open_pane(name, worktree, cmd)
         self.agents[name] = {"cwd": str(worktree), "branch": branch, "pane": pane, "since": since,
@@ -360,7 +364,7 @@ def cmd_start(args):
     prompt.parent.mkdir(exist_ok=True)
     (team / "briefs").mkdir(exist_ok=True)
     prompt.write_text(lead_prompt(team, project))
-    lead_cmd = codex_command(prompt, "workspace-write", "on-request")
+    lead_cmd = codex_command(prompt, "workspace-write", "on-request", LEAD_MODEL)
     for box in ("mail", "requests"):  # a new team starts with empty queues
         for f in (team / box).glob("*.json"):
             f.unlink()
