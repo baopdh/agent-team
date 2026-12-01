@@ -380,8 +380,9 @@ def cmd_start(args):
         register_lead(os.environ["TMUX_PANE"])
         tmux("new-window", "-d", "-n", RELAY, relay_cmd)
         os.execvp("bash", ["bash", "-c", lead_cmd])
+    # Quitting the lead closes the whole session (executors and relay included).
     pane = tmux("new-session", "-d", "-s", session, "-n", LEAD, "-c", str(project),
-                "-P", "-F", "#{pane_id}", lead_cmd).stdout.strip()
+                "-P", "-F", "#{pane_id}", f"{lead_cmd}; tmux kill-session -t {shlex.quote(session)}").stdout.strip()
     register_lead(pane)
     tmux("new-window", "-d", "-t", f"{session}:", "-n", RELAY, relay_cmd)
     print(f"team {session}; team dir {team}")

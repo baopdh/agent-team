@@ -10,4 +10,5 @@ fi
 if tmux has-session -t "$SESSION" 2>/dev/null; then
   exec tmux attach -t "$SESSION"
 fi
-exec tmux new-session -s "$SESSION" -c "$PWD" "$CMD"
+# Quitting the lead closes the whole session (executor panes and all).
+exec tmux new-session -s "$SESSION" -c "$PWD" "$CMD; tmux kill-session -t '$SESSION'"
