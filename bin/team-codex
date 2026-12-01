@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Codex agent team: a lead you talk to, one executor per task, and a relay that delivers messages.
+
+Codex agents run sandboxed and cannot reach tmux or `codex queue` themselves, so they only write
+request and message files into the team directory. The relay runs outside the sandbox in its own
+tmux window: it starts executors in their worktrees, finds each one's Codex thread, and delivers
+messages with `codex queue`. It is the only writer of the registry.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(os.path.realpath(__file__)).parent.parent
+CLI = str(ROOT / "bin" / "team-codex")
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+POLL_SECONDS = 2.0
+THREAD_WAIT_SECONDS = 120
+MAX_DELIVERY_TRIES = 5
+LEAD = "lead"
+RELAY = "relay"
+EXECUTOR_SANDBOX = "danger-full-access"
+# `codex queue` delivers only between turns, so an agent that waits inside its turn never gets the reply.
+TURN_RULE = ("A message reaches you only after your current turn ends. Whenever you are waiting for anyone "
+             "(a reply, a report, an approval), end your turn right away; do not wait, poll, sleep or re-check "
+             "inside a turn. The answer arrives as a new message and starts your next turn.")
+
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9_-]", "-", text).strip("-") or "x"
+
+
+def default_team_dir(project):
+    tmp = Path(os.environ.get("TMPDIR", "/tmp"))
+    return (tmp / "agent-team" / slug(project.name)).resolve()
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
+
+
+def drop(team, box, data):
+    """Queue a file for the relay; the name sorts by time."""
+    name = f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json"
+    write_json(Path(team) / box / name, data)
+
+
+def tmux(*args, check=True):
+    return subprocess.run(["tmux", *args], check=check, capture_output=True, text=True)
+
+
+def playbook(role):
+    text = (ROOT / "agents" / f"{role}.md").read_text()
+    return re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S).strip()
+
+
+def codex_command(prompt_file, sandbox, approval, extra=()):
+    parts = ["codex", "-s", sandbox, "-a", approval, "--no-alt-screen", *extra]
+    return " ".join(shlex.quote(p) for p in parts) + f' "$(cat {shlex.quote(str(prompt_file))})"'
+
+
+def lead_prompt(team, project):
+    cli = f"{CLI} --team {team}"
+    return f"""# You run in Codex, as the lead of an agent-team
+
+The playbook below was written for Claude Code agent teams. Under Codex its terms map to these commands
+(run them in your shell; they only write files that the team's relay picks up):
+- Spawn an executor teammate: write its brief to a file under `{team}/briefs/`, then run
+  `{cli} spawn <name> --brief-file <file> [--branch <branch>] [--worktree <path>] [--repo <path>]`.
+  The relay creates the git worktree if it is missing (default `{project.parent}/{project.name}-wt/<name>`,
+  branch `team/<name>`, from the repo at `--repo`, default this project) and starts the executor there in
+  its own tmux pane beside you. Name executors after their task, e.g. `fix-slugify`.
+- Message an executor: `{cli} msg <name> "<text>"`.
+- Messages from executors and from the relay arrive in this conversation as `[team message from <name>]`.
+- {TURN_RULE}
+- Shut an executor down: `{cli} stop <name>`, only after the user says to stop it; a finished executor stays
+  running until then. Add `--remove-worktree` only when the user also confirms removing its worktree; the
+  relay will not remove a worktree with uncommitted changes.
+- See the team: `{cli} status`.
+- Executors cannot create worktrees outside their sandbox; the relay does that, so put the worktree in the
+  spawn command, not in the brief's instructions.
+- The user talks to you in this terminal.
+
+{playbook("lead")}
+
+Start with step 1 now, then wait for the user.
+"""
+
+
+def executor_prompt(team, name, worktree, branch, brief):
+    cli = f"{CLI} --team {team}"
+    return f"""# You run in Codex, as executor `{name}` of an agent-team
+
+Your worktree is `{worktree}` on branch `{branch}`; it already exists and is your working directory.
+- Message the lead: `{cli} msg {LEAD} "<text>" --from {name}`. This is the only way the lead hears you.
+  Send questions and your final report this way.
+- Messages from the lead arrive as `[team message from {LEAD}]`.
+- {TURN_RULE}
+- Nobody watches your terminal and no approval prompt will be answered. You run without a sandbox, so
+  stay inside your worktree and your brief's scope; message the lead before anything outside it.
+
+{playbook("executor")}
+
+## Your brief
+
+{brief.strip()}
+"""
+
+
+# ---------- commands run by agents ----------
+
+def cmd_msg(args):
+    text = sys.stdin.read() if args.text == "-" else args.text
+    drop(args.team, "mail", {"to": args.to, "from": args.sender, "text": text})
+    print(f"queued for {args.to}")
+
+
+def cmd_spawn(args):
+    if args.brief_file:
+        brief = Path(args.brief_file).read_text()
+    elif args.brief:
+        brief = sys.stdin.read() if args.brief == "-" else args.brief
+    else:
+        sys.exit("give --brief-file or --brief")
+    drop(args.team, "requests", {"op": "spawn", "name": args.name, "brief": brief, "branch": args.branch,
+                                 "worktree": args.worktree, "repo": args.repo})
+    print(f"spawn requested for {args.name}; the relay reports back")
+
+
+def cmd_stop(args):
+    drop(args.team, "requests", {"op": "stop", "name": args.name, "remove_worktree": args.remove_worktree})
+    print(f"stop requested for {args.name}; the relay reports back")
+
+
+def cmd_status(args):
+    reg = Path(args.team) / "agents.json"
+    agents = json.loads(reg.read_text()) if reg.exists() else {}
+    for name, a in agents.items():
+        print(f"{name:24} {a.get('state', '?'):9} thread={a.get('thread') or '-'} cwd={a['cwd']}")
+    pending = sorted(p.name for p in (Path(args.team) / "mail").glob("*.json"))
+    print(f"undelivered messages: {len(pending)}")
+
+
+# ---------- relay ----------
+
+class Relay:
+    def __init__(self, team, session):
+        self.team = Path(team)
+        self.session = session
+        self.reg_path = self.team / "agents.json"
+        self.agents = json.loads(self.reg_path.read_text())
+        self.tries = {}
+
+    def save(self):
+        write_json(self.reg_path, self.agents)
+
+    def log(self, text):
+        print(time.strftime("%H:%M:%S"), text, flush=True)
+
+    def tell(self, to, text):
+        drop(self.team, "mail", {"to": to, "from": RELAY, "text": text})
+
+    def find_thread(self, cwd, since):
+        """The first Codex session in `cwd` that started after `since` (a session's start, not its last write)."""
+        best = None
+        for f in (CODEX_HOME / "sessions").rglob("rollout-*.jsonl"):
+            if f.stat().st_mtime < since - 5:
+                continue
+            try:
+                with f.open() as fh:
+                    meta = json.loads(fh.readline()).get("payload", {})
+                started = datetime.fromisoformat(meta["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (OSError, ValueError, KeyError):
+                continue
+            if started < since - 2 or os.path.realpath(meta.get("cwd", "")) != os.path.realpath(cwd):
+                continue
+            if not best or started < best[0]:
+                best = (started, meta.get("id"))
+        return best[1] if best else None
+
+    def resolve_threads(self):
+        for name, a in self.agents.items():
+            if a.get("thread") or a.get("state") != "starting":
+                continue
+            thread = self.find_thread(a["cwd"], a["since"])
+            if thread:
+                a["thread"], a["state"] = thread, "running"
+                self.save()
+                self.log(f"{name}: thread {thread}")
+                if name != LEAD:
+                    self.tell(LEAD, f"Executor `{name}` started in {a['cwd']} (branch {a.get('branch')}).")
+            elif time.time() - a["since"] > THREAD_WAIT_SECONDS:
+                a["state"] = "lost"
+                self.save()
+                self.log(f"{name}: no Codex thread after {THREAD_WAIT_SECONDS}s")
+                if name != LEAD:
+                    self.tell(LEAD, f"Executor `{name}` did not start a Codex session within "
+                                    f"{THREAD_WAIT_SECONDS}s; check its tmux pane {a.get('pane')}.")
+
+    def deliver(self):
+        for f in sorted((self.team / "mail").glob("*.json")):
+            m = json.loads(f.read_text())
+            a = self.agents.get(m["to"])
+            if not a:
+                self.fail(f, m, f"unknown recipient `{m['to']}`")
+                continue
+            if a.get("state") in ("stopped", "lost"):
+                self.fail(f, m, f"`{m['to']}` is {a['state']}")
+                continue
+            if not a.get("thread"):
+                continue  # still starting; retry next pass
+            text = f"[team message from {m['from']}]\n{m['text']}"
+            r = subprocess.run(["codex", "queue", "--thread", a["thread"], "--message", text],
+                               capture_output=True, text=True)
+            if r.returncode == 0:
+                self.move(f, "delivered")
+                self.log(f"{m['from']} -> {m['to']}")
+                continue
+            self.tries[f.name] = self.tries.get(f.name, 0) + 1
+            if self.tries[f.name] >= MAX_DELIVERY_TRIES:
+                self.fail(f, m, f"codex queue failed: {(r.stderr or r.stdout).strip()[-300:]}")
+
+    def fail(self, f, m, why):
+        self.move(f, "failed")
+        self.log(f"undeliverable {m['from']} -> {m['to']}: {why}")
+        if m["from"] != RELAY and m["from"] in self.agents:
+            self.tell(m["from"], f"Your message to `{m['to']}` was not delivered: {why}")
+
+    def move(self, f, box):
+        (self.team / box).mkdir(exist_ok=True)
+        f.replace(self.team / box / f.name)
+
+    def handle_requests(self):
+        for f in sorted((self.team / "requests").glob("*.json")):
+            req = json.loads(f.read_text())
+            try:
+                result = getattr(self, "op_" + req["op"])(req)
+                self.move(f, "done")
+            except Exception as e:  # report every failure to the lead; the relay keeps running
+                result = f"{req['op']} `{req.get('name')}` failed: {e}"
+                self.move(f, "failed")
+            self.log(result)
+            self.tell(LEAD, result)
+
+    def git(self, *args):
+        r = subprocess.run(["git", *args], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+        return r.stdout.strip()
+
+    def op_spawn(self, req):
+        name = slug(req["name"])
+        if name in (LEAD, RELAY) or self.agents.get(name, {}).get("state") in ("starting", "running"):
+            raise RuntimeError(f"name `{name}` is taken")
+        project = Path(self.agents[LEAD]["cwd"])
+        repo = Path(req.get("repo") or project).expanduser().resolve()
+        worktree = Path(req.get("worktree") or project.parent / f"{project.name}-wt" / name).expanduser()
+        branch = req.get("branch") or f"team/{name}"
+        if not worktree.exists():
+            exists = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                                     f"refs/heads/{branch}"], capture_output=True).returncode == 0
+            if exists:
+                self.git("-C", str(repo), "worktree", "add", str(worktree), branch)
+            else:
+                self.git("-C", str(repo), "worktree", "add", "-b", branch, str(worktree))
+        worktree = worktree.resolve()
+        branch = self.git("-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD")
+        prompt = self.team / "prompts" / f"{name}.md"
+        prompt.parent.mkdir(exist_ok=True)
+        prompt.write_text(executor_prompt(self.team, name, worktree, branch, req["brief"]))
+        # Codex's workspace-write sandbox keeps .git read-only (even with --add-dir), so a sandboxed executor
+        # cannot commit. Executors run unsandboxed, as Claude teammates inherit the lead's skipped permissions.
+        cmd = codex_command(prompt, EXECUTOR_SANDBOX, "never")
+        since = time.time()
+        pane, where = self.open_pane(name, worktree, cmd)
+        self.agents[name] = {"cwd": str(worktree), "branch": branch, "pane": pane, "since": since,
+                             "state": "starting", "thread": None}
+        self.save()
+        return f"Spawning `{name}` in {worktree} (branch {branch}, {where}); you will hear when it is up."
+
+    def open_pane(self, name, cwd, cmd):
+        """Split the lead's window, as Claude's tmux teammate mode does; a new window if it is full."""
+        lead_pane = self.agents[LEAD].get("pane")
+        r = tmux("split-window", "-d", "-t", lead_pane, "-c", str(cwd), "-P", "-F", "#{pane_id}", cmd,
+                 check=False) if lead_pane else None
+        if r and r.returncode == 0:
+            pane, where = r.stdout.strip(), "pane beside the lead"
+            tmux("select-layout", "-t", lead_pane, "tiled", check=False)
+        else:
+            pane = tmux("new-window", "-d", "-t", f"{self.session}:", "-n", name, "-c", str(cwd),
+                        "-P", "-F", "#{pane_id}", cmd).stdout.strip()
+            where = f"window `{name}`, the lead's window is full"
+        # Label every pane with its member name; a user option, so programs in the pane cannot rename it.
+        tmux("set-option", "-p", "-t", pane, "@team_member", name, check=False)
+        tmux("set-option", "-w", "-t", pane, "pane-border-status", "top", check=False)
+        tmux("set-option", "-w", "-t", pane, "pane-border-format",
+             " #{?@team_member,#{@team_member},#{pane_current_command}} ", check=False)
+        return pane, where
+
+    def op_stop(self, req):
+        name = req["name"]
+        a = self.agents.get(name)
+        if not a or name == LEAD:
+            raise RuntimeError(f"no executor `{name}`")
+        tmux("kill-pane", "-t", a["pane"], check=False)
+        a["state"] = "stopped"
+        self.save()
+        if req.get("remove_worktree"):
+            self.git("-C", a["cwd"], "worktree", "remove", a["cwd"])  # refuses if it has local changes
+            return f"Stopped `{name}` and removed worktree {a['cwd']} (branch {a['branch']} kept)."
+        return f"Stopped `{name}`; worktree {a['cwd']} kept."
+
+    def run(self):
+        for box in ("mail", "requests"):
+            (self.team / box).mkdir(parents=True, exist_ok=True)
+        self.log(f"relay up for {self.team}")
+        while True:
+            self.handle_requests()
+            self.resolve_threads()
+            self.deliver()
+            time.sleep(POLL_SECONDS)
+
+
+def cmd_relay(args):
+    Relay(args.team, args.session).run()
+
+
+# ---------- launcher ----------
+
+def cmd_start(args):
+    project = Path.cwd().resolve()
+    team = Path(args.team) if args.team else default_team_dir(project)
+    in_tmux = bool(os.environ.get("TMUX")) and not args.detach  # --detach always uses its own session
+    session = (tmux("display-message", "-p", "#S").stdout.strip() if in_tmux
+               else "team-codex-" + slug(project.name))
+    running = tmux("has-session", "-t", session, check=False).returncode == 0
+    relay_cmd = " ".join(shlex.quote(p) for p in
+                         [sys.executable, CLI, "--team", str(team), "relay", "--session", session])
+
+    if running and not in_tmux:
+        windows = tmux("list-windows", "-t", session, "-F", "#W").stdout.split()
+        if RELAY not in windows:  # the relay died; restart it so messages keep flowing
+            tmux("new-window", "-d", "-t", f"{session}:", "-n", RELAY, relay_cmd)
+        if not args.detach:
+            os.execvp("tmux", ["tmux", "attach", "-t", session])
+        return
+
+    team.mkdir(parents=True, exist_ok=True)
+    prompt = team / "prompts" / f"{LEAD}.md"
+    prompt.parent.mkdir(exist_ok=True)
+    (team / "briefs").mkdir(exist_ok=True)
+    prompt.write_text(lead_prompt(team, project))
+    lead_cmd = codex_command(prompt, "workspace-write", "on-request")
+    for box in ("mail", "requests"):  # a new team starts with empty queues
+        for f in (team / box).glob("*.json"):
+            f.unlink()
+
+    since = time.time()  # before Codex starts, so the relay can match the lead's session
+
+    def register_lead(pane):
+        write_json(team / "agents.json", {LEAD: {"cwd": str(project), "pane": pane, "since": since,
+                                                 "state": "starting", "thread": None}})
+        tmux("set-option", "-p", "-t", pane, "@team_member", LEAD, check=False)
+
+    if in_tmux:
+        register_lead(os.environ["TMUX_PANE"])
+        tmux("new-window", "-d", "-n", RELAY, relay_cmd)
+        os.execvp("bash", ["bash", "-c", lead_cmd])
+    pane = tmux("new-session", "-d", "-s", session, "-n", LEAD, "-c", str(project),
+                "-P", "-F", "#{pane_id}", lead_cmd).stdout.strip()
+    register_lead(pane)
+    tmux("new-window", "-d", "-t", f"{session}:", "-n", RELAY, relay_cmd)
+    print(f"team {session}; team dir {team}")
+    if not args.detach:
+        os.execvp("tmux", ["tmux", "attach", "-t", f"{session}:{LEAD}"])
+
+
+def main():
+    p = argparse.ArgumentParser(prog="team-codex", description=__doc__)
+    p.add_argument("--team", help="team directory (default: $TMPDIR/agent-team/<project>)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("start", help="start or attach to the team for the current directory")
+    s.add_argument("--detach", action="store_true", help="do not attach to tmux")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("msg", help="send a message to a team member")
+    s.add_argument("to")
+    s.add_argument("text", help="message text, or - to read stdin")
+    s.add_argument("--from", dest="sender", default=LEAD)
+    s.set_defaults(fn=cmd_msg)
+
+    s = sub.add_parser("spawn", help="ask the relay to start an executor")
+    s.add_argument("name")
+    s.add_argument("--brief-file")
+    s.add_argument("--brief", help="brief text, or - to read stdin")
+    s.add_argument("--branch")
+    s.add_argument("--worktree")
+    s.add_argument("--repo")
+    s.set_defaults(fn=cmd_spawn)
+
+    s = sub.add_parser("stop", help="ask the relay to stop an executor")
+    s.add_argument("name")
+    s.add_argument("--remove-worktree", action="store_true")
+    s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("status", help="show the team")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("relay", help="run the relay (started by `start`)")
+    s.add_argument("--session", required=True)
+    s.set_defaults(fn=cmd_relay)
+
+    # Plain `team-codex` (optionally with --team and --detach) starts the team, like `team` does for Claude.
+    argv = sys.argv[1:]
+    i = 2 if argv[:1] == ["--team"] else int(bool(argv) and argv[0].startswith("--team="))
+    if len(argv) <= i or argv[i] not in sub.choices and argv[i] not in ("-h", "--help"):
+        argv.insert(i, "start")
+    args = p.parse_args(argv)
+    if args.cmd != "start" and not args.team:
+        args.team = str(default_team_dir(Path.cwd().resolve()))
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
