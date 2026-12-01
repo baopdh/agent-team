@@ -293,13 +293,26 @@ class Relay:
         return f"Spawning `{name}` in {worktree} (branch {branch}, {where}); you will hear when it is up."
 
     def open_pane(self, name, cwd, cmd):
-        """Split the lead's window, as Claude's tmux teammate mode does; a new window if it is full."""
+        """Keep the lead on the left and split executor panes vertically on the right."""
         lead_pane = self.agents[LEAD].get("pane")
-        r = tmux("split-window", "-d", "-t", lead_pane, "-c", str(cwd), "-P", "-F", "#{pane_id}", cmd,
-                 check=False) if lead_pane else None
+        target, direction = lead_pane, "-h"
+        if lead_pane:
+            # Only consider this team's executors still present in the lead's window.
+            executors = {a.get("pane") for name, a in self.agents.items() if name != LEAD}
+            panes = tmux("list-panes", "-t", lead_pane, "-F", "#{pane_id} #{pane_height} #{pane_top}",
+                         check=False)
+            candidates = []
+            for line in panes.stdout.splitlines():
+                pane, height, top = line.split()
+                if pane in executors:
+                    candidates.append((int(height), int(top), pane))
+            if candidates:
+                # Split the tallest pane, preferring the lower one when heights match.
+                target, direction = max(candidates)[2], "-v"
+        r = tmux("split-window", direction, "-d", "-t", target, "-c", str(cwd), "-P", "-F", "#{pane_id}", cmd,
+                 check=False) if target else None
         if r and r.returncode == 0:
             pane, where = r.stdout.strip(), "pane beside the lead"
-            tmux("select-layout", "-t", lead_pane, "tiled", check=False)
         else:
             pane = tmux("new-window", "-d", "-t", f"{self.session}:", "-n", name, "-c", str(cwd),
                         "-P", "-F", "#{pane_id}", cmd).stdout.strip()
