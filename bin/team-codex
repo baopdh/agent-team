@@ -89,7 +89,9 @@ The playbook below was written for Claude Code agent teams. Under Codex its term
 - {TURN_RULE}
 - Shut an executor down: `{cli} stop <name>`, only after the user says to stop it; a finished executor stays
   running until then. Add `--remove-worktree` only when the user also confirms removing its worktree; the
-  relay will not remove a worktree with uncommitted changes.
+  relay will not remove a worktree with uncommitted changes. Branches are kept unless the user explicitly
+  requests `--delete-local-branch` and/or `--delete-remote-branch`, with `--merge-target <branch>`
+  (and optionally `--remote <name>`, default origin). Both source tips must be merged into the fetched target.
 - See the team: `{cli} status`.
 - Executors cannot create worktrees outside their sandbox; the relay does that, so put the worktree in the
   spawn command, not in the brief's instructions.
@@ -142,7 +144,10 @@ def cmd_spawn(args):
 
 
 def cmd_stop(args):
-    drop(args.team, "requests", {"op": "stop", "name": args.name, "remove_worktree": args.remove_worktree})
+    drop(args.team, "requests", {"op": "stop", "name": args.name, "remove_worktree": args.remove_worktree,
+                                 "delete_local_branch": args.delete_local_branch,
+                                 "delete_remote_branch": args.delete_remote_branch,
+                                 "merge_target": args.merge_target, "remote": args.remote})
     print(f"stop requested for {args.name}; the relay reports back")
 
 
@@ -287,7 +292,8 @@ class Relay:
         cmd = codex_command(prompt, EXECUTOR_SANDBOX, "never", EXECUTOR_MODEL)
         since = time.time()
         pane, where = self.open_pane(name, worktree, cmd)
-        self.agents[name] = {"cwd": str(worktree), "branch": branch, "pane": pane, "since": since,
+        repo = self.git("-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.agents[name] = {"cwd": str(worktree), "repo": repo, "branch": branch, "pane": pane, "since": since,
                              "state": "starting", "thread": None}
         self.save()
         return f"Spawning `{name}` in {worktree} (branch {branch}, {where}); you will hear when it is up."
@@ -329,13 +335,148 @@ class Relay:
         a = self.agents.get(name)
         if not a or name == LEAD:
             raise RuntimeError(f"no executor `{name}`")
-        tmux("kill-pane", "-t", a["pane"], check=False)
-        a["state"] = "stopped"
-        self.save()
+        outcomes = {"executor": "already stopped", "worktree": "kept",
+                    "local branch": "kept", "remote branch": "kept"}
+        try:
+            if a.get("state") != "stopped":
+                pane = a.get("pane")
+                if pane:
+                    # A missing pane is already stopped; other tmux failures must not authorize cleanup.
+                    panes = tmux("list-panes", "-a", "-F", "#{pane_id}", check=False)
+                    if panes.returncode:
+                        raise RuntimeError(panes.stderr.strip() or "cannot inspect tmux panes")
+                    if pane in panes.stdout.splitlines():
+                        tmux("kill-pane", "-t", pane)
+                a["state"] = "stopped"
+                self.save()
+                outcomes["executor"] = "stopped"
+        except Exception as e:
+            outcomes["executor"] = f"failed: {e}"
+            for key, flag in (("worktree", "remove_worktree"), ("local branch", "delete_local_branch"),
+                              ("remote branch", "delete_remote_branch")):
+                if req.get(flag):
+                    outcomes[key] = "blocked: executor stop failed"
+            return self.stop_report(name, outcomes)
+
+        delete_branches = req.get("delete_local_branch") or req.get("delete_remote_branch")
+        if not req.get("remove_worktree") and not delete_branches:
+            return self.stop_report(name, outcomes)
+        try:
+            cwd = Path(a["cwd"])
+            # Old registries predate repo metadata and used the lead's project by default.
+            repo = a.get("repo") or (str(cwd) if cwd.exists() else self.agents[LEAD]["cwd"])
+            repo = self.git("-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            a["repo"] = repo  # persist before removing the only executor checkout
+            self.save()
+            worktrees = self.worktrees(repo)
+            own = next((w for w in worktrees if Path(w["worktree"]).resolve() == cwd.resolve()), None)
+            if cwd.exists():
+                if not own:
+                    raise RuntimeError("executor path is not a registered worktree; refusing cleanup")
+                if self.git("-C", str(cwd), "status", "--porcelain", "--untracked-files=all",
+                            "--ignore-submodules=none"):
+                    raise RuntimeError("executor worktree is dirty")
+                if delete_branches and own.get("branch") != f"refs/heads/{a['branch']}":
+                    raise RuntimeError("executor worktree no longer uses its recorded source branch")
+            if delete_branches:
+                branch = a["branch"]
+                ref = f"refs/heads/{branch}"
+                self.git("check-ref-format", ref)
+                for w in worktrees:
+                    if w.get("branch") == ref and w is not own:
+                        raise RuntimeError(f"source branch is checked out elsewhere: {w['worktree']}")
+                if own and cwd.exists() and not req.get("remove_worktree"):
+                    raise RuntimeError("source branch is checked out; use --remove-worktree")
+                local_tip, remote_tip, remote = self.branch_cleanup_tips(repo, branch, req)
+        except Exception as e:
+            for key, flag in (("worktree", "remove_worktree"), ("local branch", "delete_local_branch"),
+                              ("remote branch", "delete_remote_branch")):
+                if req.get(flag):
+                    outcomes[key] = f"refused: {e}"
+            return self.stop_report(name, outcomes)
+
         if req.get("remove_worktree"):
-            self.git("-C", a["cwd"], "worktree", "remove", a["cwd"])  # refuses if it has local changes
-            return f"Stopped `{name}` and removed worktree {a['cwd']} (branch {a['branch']} kept)."
-        return f"Stopped `{name}`; worktree {a['cwd']} kept."
+            try:
+                if own:
+                    # Git also removes a registered worktree whose directory has already gone.
+                    self.git("-C", repo, "worktree", "remove", str(cwd))
+                    outcomes["worktree"] = "removed"
+                else:
+                    outcomes["worktree"] = "already absent"
+            except Exception as e:
+                outcomes["worktree"] = f"failed: {e}"
+                for key, flag in (("local branch", "delete_local_branch"),
+                                  ("remote branch", "delete_remote_branch")):
+                    if req.get(flag):
+                        outcomes[key] = "blocked: worktree removal failed"
+                return self.stop_report(name, outcomes)
+        for key, flag, tip in (("local branch", "delete_local_branch", local_tip if delete_branches else None),
+                               ("remote branch", "delete_remote_branch", remote_tip if delete_branches else None)):
+            if not req.get(flag):
+                continue
+            try:
+                if tip is None:
+                    outcomes[key] = "already absent"
+                    continue
+                # Recheck checkouts immediately before each deletion, including stale registrations.
+                if any(w.get("branch") == ref for w in self.worktrees(repo)):
+                    raise RuntimeError("source branch is checked out")
+                if key == "local branch":
+                    # Compare-and-delete prevents deleting a newer local tip after the merge check.
+                    self.git("-C", repo, "update-ref", "-d", ref, tip)
+                else:
+                    self.git("-C", repo, "push", f"--force-with-lease={ref}:{tip}", remote, f":{ref}")
+                outcomes[key] = "deleted"
+            except Exception as e:
+                outcomes[key] = f"failed: {e}"
+        return self.stop_report(name, outcomes)
+
+    @staticmethod
+    def stop_report(name, outcomes):
+        return f"Stop `{name}`: " + "; ".join(f"{key}: {value}" for key, value in outcomes.items()) + "."
+
+    def worktrees(self, repo):
+        raw = self.git("-C", repo, "worktree", "list", "--porcelain", "-z")
+        result, entry = [], {}
+        for field in raw.split("\0"):
+            if not field:
+                if entry:
+                    result.append(entry)
+                    entry = {}
+            else:
+                key, _, value = field.partition(" ")
+                entry[key] = value
+        if entry:
+            result.append(entry)
+        return result
+
+    def branch_cleanup_tips(self, repo, branch, req):
+        target, remote = req.get("merge_target"), req.get("remote", "origin")
+        if not target:
+            raise RuntimeError("branch cleanup requires --merge-target")
+        self.git("check-ref-format", f"refs/heads/{target}")
+        if branch == target:
+            raise RuntimeError("source branch is the merge target")
+        if not remote or remote.startswith("-"):
+            raise RuntimeError("invalid remote")
+        self.git("-C", repo, "remote", "get-url", remote)
+        self.git("-C", repo, "fetch", "--no-tags", "--no-recurse-submodules", remote, f"refs/heads/{target}")
+        target_tip = self.git("-C", repo, "rev-parse", "FETCH_HEAD^{commit}")
+        ref = f"refs/heads/{branch}"
+        local = self.git("-C", repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/")
+        local_tip = next((line.split()[0] for line in local.splitlines() if line.split()[1] == ref), None)
+        remote_tip = None
+        if self.git("-C", repo, "ls-remote", "--heads", remote, ref):
+            self.git("-C", repo, "fetch", "--no-tags", "--no-recurse-submodules", remote, ref)
+            remote_tip = self.git("-C", repo, "rev-parse", "FETCH_HEAD^{commit}")
+        for label, tip in (("local", local_tip), ("remote", remote_tip)):
+            if tip:
+                r = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", tip, target_tip],
+                                   capture_output=True, text=True)
+                if r.returncode:
+                    raise RuntimeError(f"{label} source branch has commits not in fetched {remote}/{target}"
+                                       + (f": {r.stderr.strip()}" if r.stderr else ""))
+        return local_tip, remote_tip, remote
 
     def run(self):
         for box in ("mail", "requests"):
@@ -430,6 +571,10 @@ def main():
     s = sub.add_parser("stop", help="ask the relay to stop an executor")
     s.add_argument("name")
     s.add_argument("--remove-worktree", action="store_true")
+    s.add_argument("--delete-local-branch", action="store_true", help="delete the merged local source branch")
+    s.add_argument("--delete-remote-branch", action="store_true", help="delete the merged remote source branch")
+    s.add_argument("--merge-target", help="target branch name on --remote; required for branch deletion")
+    s.add_argument("--remote", default="origin", help="remote for source and target branches (default: origin)")
     s.set_defaults(fn=cmd_stop)
 
     s = sub.add_parser("status", help="show the team")
@@ -445,6 +590,8 @@ def main():
     if len(argv) <= i or argv[i] not in sub.choices and argv[i] not in ("-h", "--help"):
         argv.insert(i, "start")
     args = p.parse_args(argv)
+    if args.cmd == "stop" and (args.delete_local_branch or args.delete_remote_branch) and not args.merge_target:
+        p.error("branch deletion requires --merge-target")
     if args.cmd != "start" and not args.team:
         args.team = str(default_team_dir(Path.cwd().resolve()))
     args.fn(args)

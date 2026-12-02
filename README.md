@@ -33,9 +33,36 @@ Agents talk by writing files that the relay delivers into the recipient's conver
 ```bash
 team-codex msg <name> "<text>" [--from <me>]   # message a team member
 team-codex spawn <name> --brief-file <file>    # [--branch B] [--worktree PATH] [--repo PATH]
-team-codex stop <name> [--remove-worktree]     # the relay refuses to remove a worktree with changes
+team-codex stop <name> [--remove-worktree]
 team-codex status
 ```
+
+Stopping keeps the worktree and both source branches by default. Worktree removal and each branch
+deletion require their own opt-in flag. For example, after merging `team/fix-slugify` into remote `main`:
+
+```bash
+team-codex stop fix-slugify --remove-worktree \
+  --delete-local-branch --delete-remote-branch --merge-target main
+```
+
+`--merge-target` is a branch name on `--remote` (default `origin`), such as `main`, rather than
+`origin/main`. The remote source branch uses the executor's recorded local branch name. Either deletion
+flag can be used alone. Request branch deletion only when the user has authorized it.
+
+Before removing the worktree or deleting branches in a branch-cleanup request, the relay fetches the
+target and any existing remote source branch. Both existing source tips must be reachable from that
+fetched target, even when only one branch is being deleted. Squash merges and cherry-picks do not
+satisfy this ancestry check. A dirty worktree, a source branch checked out elsewhere (including a stale
+worktree registration), or a failed fetch refuses cleanup. If the executor worktree still exists, branch
+deletion also requires `--remove-worktree`. Worktree removal uses Git's normal protection for local changes.
+
+Local deletion compares the tip against the checked commit; remote deletion uses an explicit
+`--force-with-lease` expected tip, so a concurrent push refuses deletion. The relay reports executor,
+worktree, local branch, and remote branch outcomes separately. Repeat the command after partial cleanup:
+already stopped executors, removed worktrees, and absent branches are accepted. New executors record
+their repository location so cleanup also works after a worktree from a different `--repo` is gone.
+Older registry entries without that location fall back to the lead's repository when their worktree is
+missing; retain or restore repository metadata for old executors that used a different repository.
 
 The team directory is `$TMPDIR/agent-team/<project>` (`mail/`, `requests/`, `agents.json`, prompts, and `delivered/`, `done/`, `failed/` for the record). The lead's and executors' prompts are `agents/lead.md` and `agents/executor.md` with a short Codex preamble that maps the playbook's terms to these commands. If the relay window dies, run `team-codex` again: it restarts the relay, and undelivered messages are still in `mail/`.
 
@@ -73,6 +100,7 @@ Nothing is added to the target project. Each agent loads the project's own rules
 
 ## Tested
 
+- Cleanup regression tests: `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` (temporary local repositories and bare remotes; no Codex or tmux sessions required).
 - Claude: spike on a fake repo with three independent bugs: lead found the rules in README, asked before spawning, three executors fixed one bug each in their own worktrees, executor-to-lead question worked, integration in a separate worktree, main untouched.
 - Codex (codex-cli 0.167.2, same fake repo): lead read the rules, showed a plan and waited for go; three executors ran at once in labelled panes beside the lead, each fixed its bug in its own worktree, committed on its own branch (with a commit identity given in the task) and reported to the lead; the lead then spawned an integration executor that merged the three branches in its own worktree and ran the full suite (3 passed); main untouched. In that run the lead stopped the executors without asking; the prompts now require the user's OK first (not yet re-run).
 - Not yet tried on a real project or with an MR flow.
